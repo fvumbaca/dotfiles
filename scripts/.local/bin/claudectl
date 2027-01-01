@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+# claudectl - manage Claude Code instances on a remote server.
+# The work happens in ../share/dotfiles/claudectl/remote.sh, which is piped over ssh.
+set -euo pipefail
+
+# Follow the stow symlink back to the repo.
+self=${BASH_SOURCE[0]}
+while [[ -L $self ]]; do
+  link=$(readlink "$self")
+  [[ $link == /* ]] || link=$(dirname "$self")/$link
+  self=$link
+done
+share=$(cd "$(dirname "$self")/../share/dotfiles" && pwd)
+# shellcheck source=../share/dotfiles/lib/ui.sh
+source "$share/lib/ui.sh"
+# shellcheck source=../share/dotfiles/claudectl/repo_path.sh
+source "$share/claudectl/repo_path.sh"
+
+host_file=${XDG_CONFIG_HOME:-$HOME/.config}/claudectl/host
+
+usage() {
+  cat <<USAGE
+${BOLD}claudectl${RESET} - manage Claude Code instances on a remote server
+
+${BOLD}Usage${RESET}
+  claudectl [-H host] <command> [options]
+
+${BOLD}Commands${RESET}
+  ${CYAN}list${RESET}                         Show instances ${DIM}(default, alias: ls)${RESET}
+  ${CYAN}start${RESET} [name] [dir]           Start an instance ${DIM}(name defaults to the directory's)${RESET}
+  ${CYAN}clone${RESET} <git-url> [name]       Clone or fetch a repo, then start an instance in it
+  ${CYAN}attach${RESET} <name>                Open an instance ${DIM}(detach: prefix, d)${RESET}
+  ${CYAN}stop${RESET} <name>... | --all       Stop instances
+  ${CYAN}restart${RESET} <name>... | --all    Restart instances, keeping the conversation
+  ${CYAN}update${RESET} [--restart]           Update Claude Code on the server
+  ${CYAN}use${RESET} <host>                   Save the default host
+
+${BOLD}Start and clone options${RESET}
+  -d, --dir <dir>              Same as [dir]: a path on the server ${DIM}(default: ~, start only)${RESET}
+  -r, --resume <id>            Resume an earlier conversation
+  -a, --attach                 Attach once started
+  --no-remote-control          Don't make it available in the Claude apps
+  -- <flags>...                Flags for claude, reused on every restart
+
+${BOLD}Global options${RESET}
+  -H, --host <host>            SSH host ${DIM}(default: \$CLAUDECTL_HOST, then 'claudectl use')${RESET}
+  -h, --help                   Show this help
+
+${BOLD}Examples${RESET}
+  claudectl use devbox
+  claudectl start ~/code/api --attach
+  claudectl start docs ~/code/docs -- --model opus
+  claudectl clone git@github.com:me/app.git   ${DIM}# ~/Development/github.com/me/app${RESET}
+  claudectl update --restart
+USAGE
+}
+
+bad_usage() { fail "$@"; hint "See claudectl --help" >&2; exit 2; }
+
+need_host() {
+  [[ -n $host ]] || host=${CLAUDECTL_HOST:-}
+  [[ -n $host || ! -r $host_file ]] || host=$(< "$host_file")
+  [[ -n $host ]] || bad_usage "No host set. Run 'claudectl use <host>' or pass --host"
+  check_host "$host"
+}
+
+check_host() { [[ $1 != -* && $1 != *[[:space:]]* ]] || bad_usage "Invalid host: $1"; }
+
+check_name() {
+  [[ $1 =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] ||
+    bad_usage "Invalid name: $1 (use letters, digits, - and _)"
+}
+
+# remote COMMAND ARG... - run remote.sh on the host. Arguments go in the
+# script itself so the server's login shell never has to parse them.
+# main reads /dev/null, or its children would eat the rest of the script.
+remote() {
+  { cat "$share/claudectl/repo_path.sh" "$share/claudectl/remote.sh"; printf 'main %s </dev/null\n' "$(shquote "$@")"; } |
+    ssh -T -- "$host" 'sh -s'
+}
+
+# Print the records that remote.sh emits.
+render() {
+  local tag a b c
+  while IFS=$'\t' read -r tag a b c; do
+    case $tag in
+      ok)     ok "$a" ;;
+      step)   step "$a" ;;
+      warn)   warn "$a" ;;
+      err)    fail "$a" ;;
+      note)   hint "$a" ;;
+      hint)   hint "$a" >&2 ;;
+      resume) hint "Resume: claudectl start $a -d $(shquote "$b") -r $c" ;;
+      stale)  warn "Still on an older version: $a"
+              hint "Run 'claudectl restart $a' to switch" >&2 ;;
+    esac
+  done
+}
+
+cmd_list() {
+  (( $# == 0 )) || bad_usage "list takes no arguments"
+  need_host
+  local out tag name status age version dir glyph
+  out=$(remote list) || { render <<< "$out"; die "Could not list instances on $host"; }
+  local rows=($' \tNAME\tSTATUS\tUPTIME\tVERSION\tDIRECTORY')
+  while IFS=$'\t' read -r tag name status age version dir; do
+    [[ $tag == row ]] || continue
+    case $status in
+      exited) glyph="${RED}○${RESET}" age=- ;;
+      *)      glyph="${GREEN}●${RESET}" age=$(duration "$age") ;;
+    esac
+    rows+=("$glyph"$'\t'"$name"$'\t'"$status"$'\t'"$age"$'\t'"$version"$'\t'"$dir")
+  done <<< "$out"
+  if (( ${#rows[@]} == 1 )); then
+    echo "No instances on $host"
+    hint "Start one with 'claudectl start <name> <dir>'"
+  else
+    table "${rows[@]}"
+  fi
+}
+
+check_repo() {
+  [[ $1 =~ ^(https?|ssh|git)://[^/-] || $1 =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*:[^:] ]] ||
+    bad_usage "Not a git URL: $1"
+  local path
+  path=$(repo_path "$1")
+  # The path becomes a directory on the server, so keep it inside ~/Development.
+  [[ $path =~ ^[A-Za-z0-9][A-Za-z0-9.-]*(/[A-Za-z0-9._~+-]+)+$ && ! $path =~ /\.\.?(/|$) ]] ||
+    bad_usage "Cannot work out a directory for: $1"
+}
+
+# launch start|clone ARG... - the two differ only in where the directory comes from.
+launch() {
+  local command=$1 repo=''
+  shift
+  if [[ $command == clone ]]; then
+    [[ -n ${1:-} && $1 != -* ]] || bad_usage "clone needs a git URL first"
+    repo=$1; shift
+    check_repo "$repo"
+  fi
+  local name='' dir='' resume='' attach='' remote_control=1 arg
+  while (( $# )); do
+    case $1 in
+      -d|--dir)    [[ -z $repo ]] || bad_usage "clone picks the directory itself"
+                   [[ -n ${2:-} ]] || bad_usage "$1 needs a directory"; dir=$2; shift ;;
+      -r|--resume) [[ -n ${2:-} ]] || bad_usage "$1 needs a conversation id"; resume=$2; shift ;;
+      -a|--attach) attach=1 ;;
+      --no-remote-control) remote_control='' ;;
+      --)          shift; break ;;
+      -*)          bad_usage "Unknown option: $1 (put claude flags after --)" ;;
+      *)
+        # Names cannot contain / or ~, so a first argument that does is the directory.
+        if [[ -z $name && -z $dir && $1 != */* && $1 != '~' ]]; then name=$1
+        elif [[ -z $dir && -z $repo ]]; then dir=$1
+        else bad_usage "Unexpected argument: $1"
+        fi ;;
+    esac
+    shift
+  done
+  for arg in "$@"; do
+    case $arg in
+      -c|--continue|-r|--resume|--resume=*|--session-id|--session-id=*)
+        bad_usage "claudectl tracks the conversation itself. Use 'claudectl start --resume <id>'" ;;
+    esac
+  done
+  if [[ -z $name ]]; then
+    [[ -n $dir$repo ]] || bad_usage "start needs a name or a directory"
+    name=$(basename "${dir:-$(repo_path "$repo")}" | tr -c 'A-Za-z0-9_\n-' '-')
+  fi
+  check_name "$name"
+  need_host
+  # The local shell expands ~ to the local home. Undo that.
+  if [[ $dir == "$HOME" || $dir == "$HOME"/* ]]; then dir="~${dir#"$HOME"}"; fi
+
+  # Stored with the other flags, so restarts keep the choice.
+  [[ -z $remote_control ]] || set -- --remote-control "$name" "$@"
+
+  remote "$command" "$name" "${repo:-$dir}" "$resume" "$(shquote "$@")" | render
+  if [[ -n $attach ]]; then cmd_attach "$name"; else hint "Open it with: claudectl attach $name"; fi
+}
+
+cmd_attach() {
+  (( $# == 1 )) || bad_usage "attach needs one name"
+  check_name "$1"
+  need_host
+  # Fall back to a common TERM: servers often lack terminfo for newer terminals.
+  exec ssh -t -- "$host" "exec sh -c '
+    PATH=\"\$PATH:/opt/homebrew/bin:/usr/local/bin\"
+    infocmp >/dev/null 2>&1 || export TERM=xterm-256color
+    tmux has-session -t \"=cc-$1\" 2>/dev/null || { echo \"No instance named $1\" >&2; exit 1; }
+    exec tmux -u attach-session -t \"=cc-$1\"'"
+}
+
+# on_instances COMMAND NAME...|--all
+on_instances() {
+  local command=$1 all='' names=() arg
+  shift
+  for arg in "$@"; do
+    case $arg in
+      -a|--all) all=1 ;;
+      *)        check_name "$arg"; names+=("$arg") ;;
+    esac
+  done
+  if [[ -n $all ]]; then
+    (( ${#names[@]} == 0 )) || bad_usage "Pass names or --all, not both"
+    need_host
+    remote "$command" | render
+  else
+    (( ${#names[@]} )) || bad_usage "$command needs a name or --all"
+    need_host
+    remote "$command" "${names[@]}" | render
+  fi
+}
+
+cmd_update() {
+  local mode=report
+  case "$*" in
+    '') ;;
+    --restart) mode=restart ;;
+    *) bad_usage "update only takes --restart" ;;
+  esac
+  need_host
+  step "Updating Claude Code on $host"
+  remote update "$mode" | render
+}
+
+cmd_use() {
+  (( $# == 1 )) && [[ -n $1 ]] || bad_usage "use needs a host"
+  check_host "$1"
+  mkdir -p "$(dirname "$host_file")"
+  printf '%s\n' "$1" > "$host_file"
+  ok "Default host is now $1"
+}
+
+host=''
+while (( $# )); do
+  case $1 in
+    -H|--host) [[ -n ${2:-} ]] || bad_usage "$1 needs a host"; host=$2; shift 2 ;;
+    -h|--help) usage; exit ;;
+    *) break ;;
+  esac
+done
+
+command=${1:-list}
+(( $# == 0 )) || shift
+# Let --help work after a command too, but leave claude's own flags alone.
+for arg in "$@"; do
+  case $arg in
+    --) break ;;
+    -h|--help) usage; exit ;;
+  esac
+done
+
+case $command in
+  list|ls)      cmd_list "$@" ;;
+  start|clone)  launch "$command" "$@" ;;
+  attach)       cmd_attach "$@" ;;
+  stop|restart) on_instances "$command" "$@" ;;
+  update)       cmd_update "$@" ;;
+  use)          cmd_use "$@" ;;
+  help)         usage ;;
+  *)            bad_usage "Unknown command: $command" ;;
+esac
