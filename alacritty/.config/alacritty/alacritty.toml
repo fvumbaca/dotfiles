@@ -1,9 +1,0 @@
-shell = "/opt/homebrew/bin/bash"
-# shell = "/opt/homebrew/bin/nvim -c term"
-
-[scrolling]
-history = 100000
-
-[font]
-normal = { family = "UbuntuMono Nerd Font" }
-size = 17 
